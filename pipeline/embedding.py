@@ -3,29 +3,22 @@ import numpy as np, torch
 from sentence_transformers import SentenceTransformer
 import pandas as pd
 import matplotlib
-import shutil
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from sklearn.decomposition import PCA
-import zipfile
-import gdown  # pip install gdown
+
 
 class Embedding:
 
-    def __init__(self, out_dir, con, seed):
+    def __init__(self, out_dir, con, seed=42):   # FIX: seed added
         self.con = con
         self.out_dir = out_dir
         self.seed = seed
 
-    def embed_items(self, limit=None, batch_size=256, chunk=20000):
-        """a important warning this model will use local all-MiniLM-l6-v2 so you must download the model and make a folder named models and put the model in it"""
-
-        src = f"'{self.out_dir}/item_features_full.parquet'"
-        n = self.con.execute(f"SELECT COUNT(*) FROM {src}").fetchone()[0]
-        if limit:
-            n = min(n, limit)
-        print(f"items to embed: {n:,}")
-
+    def _load_model(self):
+        """a important warning this model will use local all-MiniLM-l6-v2 so you must
+        download the model and make a folder named models and put the model in it"""
         device = "cuda" if torch.cuda.is_available() else "cpu"
         print("device:", device)
         model = SentenceTransformer(
@@ -36,6 +29,17 @@ class Embedding:
         model.max_seq_length = 128
         if device == "cuda":
             model.half()  # fp16: faster, less VRAM
+        return model
+
+    def embed_items(self, limit=None, batch_size=256, chunk=20000):
+        """Embeds ALL items of item_features.parquet from scratch."""
+        src = f"'{self.out_dir}/item_features.parquet'"   # FIX: was item_features_full
+        n = self.con.execute(f"SELECT COUNT(*) FROM {src}").fetchone()[0]
+        if limit:
+            n = min(n, limit)
+        print(f"items to embed: {n:,}")
+
+        model = self._load_model()
 
         os.makedirs(f"{self.out_dir}/emb", exist_ok=True)
         emb = np.lib.format.open_memmap(
@@ -61,8 +65,79 @@ class Embedding:
         emb.flush()
         np.save(f"{self.out_dir}/emb/item_ids.npy", np.array(ids))
 
-    def pca_plot(self, sample=50000, top_cats=8):
+    def embed_missing(self, batch_size=256, chunk=20000):
+        """NEW: reuse the Phase 2 embeddings. Item text does not change over time,
+        so only items that are in item_features.parquet but NOT yet embedded
+        are encoded, then appended. Always look vectors up by id, never by position."""
+        d = f"{self.out_dir}/emb"
+        old_ids = np.load(f"{d}/item_ids.npy", allow_pickle=True)
+        old_emb = np.load(f"{d}/item_emb.npy", mmap_mode="r")
+        have = set(old_ids.tolist())
 
+        rows_all = self.con.execute(f"""
+            SELECT parent_asin, item_text
+            FROM '{self.out_dir}/item_features.parquet'
+            ORDER BY parent_asin
+        """).fetchall()
+        todo = [r for r in rows_all if r[0] not in have]
+        print(f"already embedded: {len(have):,} | missing: {len(todo):,}")
+        if not todo:
+            return
+
+        model = self._load_model()
+        n_old, n_new = len(old_ids), len(todo)
+        new_emb = np.lib.format.open_memmap(
+            f"{d}/item_emb_new.npy", mode="w+",
+            dtype=np.float16, shape=(n_old + n_new, 384))
+        for s in range(0, n_old, 200000):          # copy old vectors in blocks
+            new_emb[s:s + 200000] = old_emb[s:s + 200000]
+        for s in range(0, n_new, chunk):
+            part = todo[s:s + chunk]
+            vec = model.encode([r[1] for r in part], batch_size=batch_size,
+                               normalize_embeddings=True,
+                               convert_to_numpy=True, show_progress_bar=False)
+            new_emb[n_old + s:n_old + s + len(part)] = vec.astype(np.float16)
+            print(f"embedded {s + len(part):,}/{n_new:,}")
+        new_emb.flush()
+        del new_emb, old_emb
+        new_ids = np.array(list(old_ids) + [r[0] for r in todo])
+        os.replace(f"{d}/item_emb_new.npy", f"{d}/item_emb.npy")
+        np.save(f"{d}/item_ids.npy", new_ids)
+
+    def embed_dataset_items(self, batch_size=256, chunk=20000):
+        """Phase 3: embed ONLY the items that appear in pair_dataset.parquet.
+        Writes emb/dataset_emb.npy (float16, normalized) and emb/dataset_ids.npy."""
+        D = f"'{self.out_dir}/pair_dataset.parquet'"
+        where = f"""
+            FROM '{self.out_dir}/item_features.parquet' f
+            WHERE f.parent_asin IN (SELECT item_a FROM {D} UNION SELECT item_b FROM {D})
+        """
+        n = self.con.execute(f"SELECT COUNT(*) {where}").fetchone()[0]
+        print(f"dataset items to embed: {n:,}")
+        model = self._load_model()
+
+        os.makedirs(f"{self.out_dir}/emb", exist_ok=True)
+        emb = np.lib.format.open_memmap(
+            f"{self.out_dir}/emb/dataset_emb.npy", mode="w+",
+            dtype=np.float16, shape=(n, 384))
+        res = self.con.execute(
+            f"SELECT f.parent_asin, f.item_text {where} ORDER BY f.parent_asin")
+        ids, i = [], 0
+        while True:
+            rows = res.fetchmany(chunk)
+            if not rows:
+                break
+            ids.extend(r[0] for r in rows)
+            vec = model.encode([r[1] for r in rows], batch_size=batch_size,
+                               normalize_embeddings=True,
+                               convert_to_numpy=True, show_progress_bar=False)
+            emb[i:i + len(rows)] = vec.astype(np.float16)
+            i += len(rows)
+            print(f"embedded {i:,}/{n:,}")
+        emb.flush()
+        np.save(f"{self.out_dir}/emb/dataset_ids.npy", np.array(ids))
+
+    def pca_plot(self, sample=50000, top_cats=8):
         emb = np.load(f"{self.out_dir}/emb/item_emb.npy", mmap_mode="r")
         ids = np.load(f"{self.out_dir}/emb/item_ids.npy", allow_pickle=True)
         rng = np.random.default_rng(self.seed)
@@ -71,14 +146,14 @@ class Embedding:
 
         cat = self.con.execute(f"""
             SELECT parent_asin, main_category
-            FROM '{self.out_dir}/item_features_full.parquet'
-        """).df().set_index("parent_asin")["main_category"]
+            FROM '{self.out_dir}/meta_clean.parquet'
+        """).df().drop_duplicates("parent_asin").set_index("parent_asin")["main_category"]
         labels = cat.reindex(ids[idx]).fillna("Unknown").values
         top = pd.Series(labels).value_counts().head(top_cats).index
         labels = np.where(np.isin(labels, top), labels, "Other")
 
         os.makedirs("reports", exist_ok=True)
-        os.makedirs("reports/emdeded_items", exist_ok=True)
+        os.makedirs("reports/emdeded items", exist_ok=True)
         # (a) how many components are needed
         full = PCA(n_components=100, random_state=self.seed).fit(X)
         cum = full.explained_variance_ratio_.cumsum()
@@ -103,60 +178,12 @@ class Embedding:
         plt.xlabel("PC1");
         plt.ylabel("PC2");
         plt.tight_layout()
-        plt.savefig("reports/emdeded_items/pca_2d.png", dpi=150);
+        plt.savefig("reports/emdeded items/pca_2d.png", dpi=150);
         plt.close()
 
-    @staticmethod
-    def get_model_path():
-        """Return models/all-MiniLM-L6-v2. Downloads from Google Drive if needed,
-        and accepts any folder layout inside the zip."""
-        MODELS_DIR = "models"
-        MODEL_NAME = "all-MiniLM-L6-v2"
-        MODEL_PATH = f"{MODELS_DIR}/{MODEL_NAME}"
-        MODEL_DRIVE_ID = "1UPFv9gAAGbmPXQnRE3Fo0WZi_8xB0y2W"
-        TMP = f"{MODELS_DIR}/_model_tmp"
-
-        def find_root(base):
-            for root, _, files in os.walk(base):
-                if "config.json" in files and "modules.json" in files:
-                    return root
-            return None
-
-        if os.path.isfile(f"{MODEL_PATH}/config.json"):
-            return MODEL_PATH
-        os.makedirs(MODELS_DIR, exist_ok=True)
-
-        root = find_root(MODELS_DIR)  # maybe already unpacked by an earlier run
-        if root is None:
-            zip_path = f"{MODELS_DIR}/{MODEL_NAME}.zip"
-            print("Model not found locally, downloading from Google Drive ...")
-            gdown.download(id=MODEL_DRIVE_ID, output=zip_path, quiet=False)
-            if not zipfile.is_zipfile(zip_path):
-                raise RuntimeError(
-                    "Download failed (Drive may be limiting this file). Download the zip by hand from "
-                    f"https://drive.google.com/file/d/{MODEL_DRIVE_ID}/view and unzip it into '{MODELS_DIR}/'")
-            with zipfile.ZipFile(zip_path) as z:
-                z.extractall(MODELS_DIR)
-            os.remove(zip_path)
-            root = find_root(MODELS_DIR)
-            if root is None:
-                raise FileNotFoundError("The zip does not contain a sentence-transformers model "
-                                        "(config.json and modules.json were not found).")
-
-        # move whatever layout the zip had into models/all-MiniLM-L6-v2
-        if os.path.abspath(root) == os.path.abspath(MODELS_DIR):  # files were unpacked directly into models/
-            os.makedirs(TMP, exist_ok=True)
-            for name in os.listdir(MODELS_DIR):
-                if name != "_model_tmp":
-                    shutil.move(f"{MODELS_DIR}/{name}", f"{TMP}/{name}")
-        else:
-            shutil.move(root, TMP)
-        shutil.rmtree(MODEL_PATH, ignore_errors=True)
-        shutil.move(TMP, MODEL_PATH)
-        print("donwlaod has finished")
-        return MODEL_PATH
-
     def embed(self):
-        self.get_model_path()
-        self.embed_items()
+        if os.path.exists(f"{self.out_dir}/emb/item_emb.npy"):
+            self.embed_missing()      # reuse Phase 2 vectors, add only new items
+        else:
+            self.embed_items()
         self.pca_plot()

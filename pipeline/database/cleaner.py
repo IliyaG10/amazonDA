@@ -1,30 +1,54 @@
 class Cleaner:
-    def __init__(self, con, meta_dir,rev_dir, out_dir):
+    def __init__(self, con, meta_dir, rev_dir, out_dir):
         self.con = con
         self.meta_dir = meta_dir
         self.rev_dir = rev_dir
         self.out_dir = out_dir
 
-
-    def clean_reviews(self):
+    def compute_cutoffs(self, q_train=0.70, q_val=0.85):
+        """Global time cutoffs: train < t1 <= val < t2 <= test.
+        Written once to cutoffs.parquet so every later step uses the same split."""
         self.con.execute(f"""
             COPY (
-                SELECT DISTINCT ON (user_id, parent_asin)
-                       user_id, parent_asin, timestamp, rating,
-                       verified_purchase, helpful_vote, text,
-                       LENGTH(text) AS text_len,
-                       (hash(user_id) % 10 = 0) AS is_test
+                SELECT approx_quantile(timestamp, {q_train})::BIGINT AS t1,
+                       approx_quantile(timestamp, {q_val})::BIGINT AS t2
                 FROM '{self.rev_dir}/*.parquet'
-                WHERE user_id IS NOT NULL
-                  AND parent_asin IS NOT NULL
-                  AND text IS NOT NULL
-                  AND TRIM(text) <> ''
-                ORDER BY user_id, parent_asin, timestamp
+                WHERE timestamp IS NOT NULL
+            ) TO '{self.out_dir}/cutoffs.parquet' (FORMAT parquet)
+        """)
+        print(self.con.execute(f"""
+            SELECT epoch_ms(t1) AS train_ends, epoch_ms(t2) AS val_ends
+            FROM '{self.out_dir}/cutoffs.parquet'
+        """).df())
+
+    def clean_reviews(self):
+        """Adds a time-based `period` column (train / val / test).
+        `is_test` (random 10% of users) is kept only as an optional
+        'new users' check; nothing filters on it any more."""
+        self.con.execute(f"""
+            COPY (
+                SELECT c.*,
+                       CASE WHEN c.timestamp < q.t1 THEN 'train'
+                            WHEN c.timestamp < q.t2 THEN 'val'
+                            ELSE 'test' END AS period
+                FROM (
+                    SELECT DISTINCT ON (user_id, parent_asin)
+                           user_id, parent_asin, timestamp, rating,
+                           verified_purchase, helpful_vote, text,
+                           LENGTH(text) AS text_len,
+                           (hash(user_id) % 10 = 0) AS is_test
+                    FROM '{self.rev_dir}/*.parquet'
+                    WHERE user_id IS NOT NULL
+                      AND parent_asin IS NOT NULL
+                      AND text IS NOT NULL
+                      AND TRIM(text) <> ''
+                    ORDER BY user_id, parent_asin, timestamp
+                ) c
+                CROSS JOIN '{self.out_dir}/cutoffs.parquet' q
             )
             TO '{self.out_dir}/reviews_clean.parquet'
             (FORMAT parquet, COMPRESSION zstd)
         """)
-
 
     def clean_meta(self):
         self.con.execute(f"""
