@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=66"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "amazon-recs-phase3"
+version = "0.1.0"
+description = "Temporal co-review ranking and product search for Amazon Reviews data"
+requires-python = ">=3.10"
+dynamic = ["dependencies", "optional-dependencies"]
+
+[project.scripts]
+amazon-recs = "amazon_recs.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["amazon_recs*"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements-core.txt"]}
+
+[tool.setuptools.dynamic.optional-dependencies]
+minilm = {file = ["requirements-minilm.txt"]}

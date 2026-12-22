@@ -1,0 +1,26 @@
+# Edit here, or override any setting for one command: make data RAW_DIR=/mnt/amazon
+# Paths are relative to this project, NOT to the experiment directory.
+: "${RAW_DIR:=/media/ghaedi/Data/Amazon}"
+: "${RUN_DIR:=runs/main}"                  # one independent experiment per directory
+: "${CACHE_DIR:=raw_cache}"                # shared JSONL -> Parquet shards
+: "${MODEL_DIR:=models/all-MiniLM-L6-v2}"
+: "${ENCODER:=minilm}"                     # minilm | hash (offline smoke tests only)
+: "${BATCH_SIZE:=128}"
+: "${AMAZON_MEMORY:=4GB}"                  # DuckDB only, not a limit on Python or CUDA
+: "${AMAZON_THREADS:=2}"
+: "${BUCKETS:=16}"
+: "${MIN_REVIEWS:=5}"
+: "${MIN_CAT_ITEMS:=1000}"
+: "${PAIR_POLICY:=confidence}"             # baseline | confidence
+: "${TEXT_MODE:=enriched}"                 # baseline | enriched
+: "${COMPACT:=0}"                          # 1 drops review bodies and metadata images
+: "${TASK:=both}"                          # both | cross | same
+: "${CROSS:=c}"                            # c | c2 | e; mp only for validation-snapshot lookup
+: "${MP_TRAIN_Q:=3000}"                    # maximum Phase 3.6 training queries per window
+: "${E_TRAIN_Q:=3000}"                     # maximum E training queries per window
+: "${QUERIES:=3000}"                       # maximum validation/test queries per list
+: "${P37_ANCHORS:=512}"                    # Phase 3.7 training-catalogue anchors (no labels)
+: "${PHASE37_OUT:=reports/phase37}"         # new directory outside RUN_DIR; never overwritten
+: "${K:=5}"                                # recommendations per list
+: "${MATCHES:=10}"                         # number of search matches
+: "${SNAPSHOT:=latest}"                    # find/suggest only; test always uses pre-test graph
